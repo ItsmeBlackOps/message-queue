@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Message Queue Dashboard</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    .status-unread { background: #fef3c7; color: #92400e; }
+    .status-processing { background: #dbeafe; color: #1e40af; }
+    .status-read { background: #d1fae5; color: #065f46; }
+    .fade-in { animation: fadeIn 0.2s ease-in; }
+    @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+    pre { white-space: pre-wrap; word-break: break-all; }
+  </style>
+</head>
+<body class="bg-gray-950 text-gray-100 min-h-screen">
+  <div class="max-w-7xl mx-auto px-4 py-6">
+    <!-- Header -->
+    <div class="flex items-center justify-between mb-6">
+      <h1 class="text-2xl font-bold text-white">Message Queue</h1>
+      <div class="flex items-center gap-3">
+        <select id="topicFilter" class="bg-gray-800 border border-gray-700 rounded px-3 py-1.5 text-sm">
+          <option value="intervue">intervue</option>
+        </select>
+        <button onclick="refresh()" class="bg-blue-600 hover:bg-blue-700 px-3 py-1.5 rounded text-sm font-medium">Refresh</button>
+      </div>
+    </div>
+
+    <!-- Stats Bar -->
+    <div id="statsBar" class="grid grid-cols-4 gap-4 mb-6">
+      <div class="bg-gray-900 rounded-lg p-4 border border-gray-800">
+        <div class="text-sm text-gray-400">Unread</div>
+        <div id="statUnread" class="text-3xl font-bold text-yellow-400">-</div>
+      </div>
+      <div class="bg-gray-900 rounded-lg p-4 border border-gray-800">
+        <div class="text-sm text-gray-400">Processing</div>
+        <div id="statProcessing" class="text-3xl font-bold text-blue-400">-</div>
+      </div>
+      <div class="bg-gray-900 rounded-lg p-4 border border-gray-800">
+        <div class="text-sm text-gray-400">Read</div>
+        <div id="statRead" class="text-3xl font-bold text-green-400">-</div>
+      </div>
+      <div class="bg-gray-900 rounded-lg p-4 border border-gray-800">
+        <div class="text-sm text-gray-400">Total</div>
+        <div id="statTotal" class="text-3xl font-bold text-white">-</div>
+      </div>
+    </div>
+
+    <!-- Filters -->
+    <div class="flex gap-3 mb-4">
+      <select id="statusFilter" onchange="loadMessages()" class="bg-gray-800 border border-gray-700 rounded px-3 py-1.5 text-sm">
+        <option value="all">All Status</option>
+        <option value="unread">Unread</option>
+        <option value="processing">Processing</option>
+        <option value="read">Read</option>
+      </select>
+      <input id="searchInput" type="text" placeholder="Search by subject, sender..."
+             class="bg-gray-800 border border-gray-700 rounded px-3 py-1.5 text-sm flex-1"
+             oninput="debounceSearch()">
+    </div>
+
+    <!-- Table -->
+    <div class="bg-gray-900 rounded-lg border border-gray-800 overflow-hidden">
+      <table class="w-full text-sm">
+        <thead class="bg-gray-800 text-gray-400">
+          <tr>
+            <th class="text-left px-4 py-3 w-48">Message ID</th>
+            <th class="text-left px-4 py-3">Subject / Payload</th>
+            <th class="text-left px-4 py-3 w-28">Status</th>
+            <th class="text-left px-4 py-3 w-36">Created</th>
+            <th class="text-left px-4 py-3 w-24">Actions</th>
+          </tr>
+        </thead>
+        <tbody id="messageTable" class="divide-y divide-gray-800"></tbody>
+      </table>
+    </div>
+
+    <!-- Pagination -->
+    <div id="pagination" class="flex items-center justify-between mt-4 text-sm text-gray-400"></div>
+
+    <!-- Detail Panel -->
+    <div id="detailPanel" class="hidden fixed inset-0 bg-black/50 z-50 flex justify-end">
+      <div class="w-[600px] bg-gray-900 h-full overflow-y-auto p-6 border-l border-gray-700 fade-in">
+        <div class="flex justify-between mb-4">
+          <h2 class="text-lg font-bold">Message Detail</h2>
+          <button onclick="closeDetail()" class="text-gray-400 hover:text-white text-xl">&times;</button>
+        </div>
+        <div id="detailContent"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const API = window.location.origin;
+    const API_KEY = localStorage.getItem('mq_api_key') || '';
+    let currentPage = 1;
+    let searchTimeout;
+
+    // Prompt for API key if not set
+    if (!API_KEY) {
+      const key = prompt('Enter your MQ API Key (leave blank for open access):');
+      if (key) localStorage.setItem('mq_api_key', key);
+    }
+
+    function headers() {
+      const h = { 'Content-Type': 'application/json' };
+      const key = localStorage.getItem('mq_api_key');
+      if (key) h['Authorization'] = `Bearer ${key}`;
+      return h;
+    }
+
+    function topic() {
+      return document.getElementById('topicFilter').value;
+    }
+
+    async function loadStats() {
+      try {
+        const res = await fetch(`${API}/api/stats`, { headers: headers() });
+        const data = await res.json();
+        const t = data[topic()] || { unread: 0, processing: 0, read: 0, total: 0 };
+        document.getElementById('statUnread').textContent = t.unread || 0;
+        document.getElementById('statProcessing').textContent = t.processing || 0;
+        document.getElementById('statRead').textContent = t.read || 0;
+        document.getElementById('statTotal').textContent = t.total || 0;
+      } catch (e) {
+        console.error('Stats error:', e);
+      }
+    }
+
+    async function loadMessages(page = 1) {
+      currentPage = page;
+      const status = document.getElementById('statusFilter').value;
+      const search = document.getElementById('searchInput').value;
+      const params = new URLSearchParams({
+        topic: topic(), page: String(page), limit: '30', status
+      });
+      if (search) params.set('search', search);
+
+      try {
+        const res = await fetch(`${API}/api/messages?${params}`, { headers: headers() });
+        const data = await res.json();
+        renderTable(data.messages || []);
+        renderPagination(data.pagination || {});
+      } catch (e) {
+        console.error('Messages error:', e);
+      }
+    }
+
+    function renderTable(messages) {
+      const tbody = document.getElementById('messageTable');
+      if (messages.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" class="px-4 py-8 text-center text-gray-500">No messages</td></tr>';
+        return;
+      }
+      tbody.innerHTML = messages.map(m => {
+        const subject = m.payload?.subject || JSON.stringify(m.payload).slice(0, 80);
+        const sender = m.payload?.sender || '';
+        const age = timeAgo(new Date(m.createdAt));
+        return `<tr class="hover:bg-gray-800/50 cursor-pointer" onclick='showDetail(${JSON.stringify(m).replace(/'/g, "&#39;")})'>
+          <td class="px-4 py-3 font-mono text-xs text-gray-400">${m.messageId.slice(0, 12)}...</td>
+          <td class="px-4 py-3">
+            <div class="font-medium text-white truncate max-w-md">${esc(subject)}</div>
+            <div class="text-xs text-gray-500">${esc(sender)}</div>
+          </td>
+          <td class="px-4 py-3"><span class="status-${m.status} px-2 py-0.5 rounded text-xs font-medium">${m.status.toUpperCase()}</span></td>
+          <td class="px-4 py-3 text-gray-400">${age}</td>
+          <td class="px-4 py-3">
+            <button onclick="event.stopPropagation(); reproduce('${m.messageId}')"
+                    class="bg-gray-700 hover:bg-gray-600 px-2 py-1 rounded text-xs" title="Re-queue">↺</button>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+
+    function renderPagination(p) {
+      const el = document.getElementById('pagination');
+      if (!p.totalPages || p.totalPages <= 1) { el.innerHTML = ''; return; }
+      el.innerHTML = `
+        <span>Page ${p.page} of ${p.totalPages} (${p.total} messages)</span>
+        <div class="flex gap-2">
+          <button onclick="loadMessages(${p.page - 1})" ${p.page <= 1 ? 'disabled' : ''}
+                  class="px-3 py-1 bg-gray-800 rounded disabled:opacity-30">Prev</button>
+          <button onclick="loadMessages(${p.page + 1})" ${p.page >= p.totalPages ? 'disabled' : ''}
+                  class="px-3 py-1 bg-gray-800 rounded disabled:opacity-30">Next</button>
+        </div>`;
+    }
+
+    function showDetail(m) {
+      const el = document.getElementById('detailContent');
+      el.innerHTML = `
+        <div class="space-y-4">
+          <div><span class="text-gray-400 text-xs">Message ID</span><div class="font-mono text-sm">${m.messageId}</div></div>
+          <div><span class="text-gray-400 text-xs">Status</span><div><span class="status-${m.status} px-2 py-0.5 rounded text-xs font-medium">${m.status.toUpperCase()}</span></div></div>
+          <div><span class="text-gray-400 text-xs">Topic</span><div>${m.topic}</div></div>
+          <div><span class="text-gray-400 text-xs">Created</span><div>${new Date(m.createdAt).toLocaleString()}</div></div>
+          <div><span class="text-gray-400 text-xs">Processed</span><div>${m.processedAt ? new Date(m.processedAt).toLocaleString() : 'N/A'}</div></div>
+          <div><span class="text-gray-400 text-xs">Attempts</span><div>${m.consumeAttempts} consume / ${m.retryCount} reproduce</div></div>
+          ${m.lastError ? `<div><span class="text-gray-400 text-xs">Last Error</span><div class="text-red-400">${esc(m.lastError)}</div></div>` : ''}
+          <div>
+            <span class="text-gray-400 text-xs">Payload</span>
+            <pre class="bg-gray-800 rounded p-3 mt-1 text-xs max-h-96 overflow-y-auto">${esc(JSON.stringify(m.payload, null, 2))}</pre>
+          </div>
+          <button onclick="reproduce('${m.messageId}')" class="bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded text-sm font-medium w-full">
+            ↺ Reproduce (Re-queue)
+          </button>
+        </div>`;
+      document.getElementById('detailPanel').classList.remove('hidden');
+    }
+
+    function closeDetail() {
+      document.getElementById('detailPanel').classList.add('hidden');
+    }
+
+    async function reproduce(messageId) {
+      try {
+        await fetch(`${API}/api/reproduce`, {
+          method: 'POST',
+          headers: headers(),
+          body: JSON.stringify({ messageId }),
+        });
+        refresh();
+      } catch (e) {
+        console.error('Reproduce error:', e);
+      }
+    }
+
+    function debounceSearch() {
+      clearTimeout(searchTimeout);
+      searchTimeout = setTimeout(() => loadMessages(), 300);
+    }
+
+    function refresh() {
+      loadStats();
+      loadMessages(currentPage);
+    }
+
+    function timeAgo(date) {
+      const s = Math.floor((Date.now() - date.getTime()) / 1000);
+      if (s < 60) return s + 's ago';
+      if (s < 3600) return Math.floor(s / 60) + 'm ago';
+      if (s < 86400) return Math.floor(s / 3600) + 'h ago';
+      return Math.floor(s / 86400) + 'd ago';
+    }
+
+    function esc(s) {
+      const d = document.createElement('div');
+      d.textContent = s;
+      return d.innerHTML;
+    }
+
+    // Initial load
+    refresh();
+    // Auto-refresh stats every 10 seconds
+    setInterval(loadStats, 10000);
+  </script>
+</body>
+</html>
